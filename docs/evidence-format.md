@@ -88,9 +88,51 @@ Compare by Hamming distance and never by equality: another decoder may differ by
 a bit or two. Keely flags photos within 10 bits of a photo from a different
 booking (`similar_photos`). That is a signal to look at, not a finding.
 
+### v4 (`format = 4`, everything written after migration 0181)
+
+```
+entry_hash = sha256( prev_hash |booking_id |kind |label |storage_path
+                     |file_sha256 |btc_block_height |btc_block_hash |phash
+                     |context_sha256 |created_iso )
+
+context_sha256 = sha256( actor_id |captured_iso |source |device_id |geo )
+```
+
+NULLs are the empty string, as before. The context fields are set when the entry is made:
+
+- `actor_id`: the signed-in user who made the entry, set by the server. It is empty for
+  a server-side entry with no user, such as a renter-side step.
+- `captured_iso`: for a photo, the time the device says it was taken, formatted like
+  `created_iso`. It is the device's own statement, not Keely's clock.
+- `source`: for a photo, `camera` (a frame from the app's own live camera) or `file`
+  (an image the device handed over, from the camera input or picked from files).
+- `device_id`: the app's random id for the browser that made the entry.
+- `geo`: `lat,lng,accuracy` (6 decimals, accuracy in whole metres), `denied` (the
+  device refused) or `unavailable`. Only a staff device of the company can record one;
+  a renter's entry never carries a location.
+
+The context is hashed separately so a record can be checked without revealing it.
+The renter's proof bundle carries `context_sha256` only, with no staff id, device or
+coordinates. The operator's data export carries the raw fields, so the digest can be
+recomputed from them and must match. v1–v3 rows keep their own formulas.
+
+`staff_location` entries record where the staff device was when a handover or return
+started and finished: `label` is `handover start`, `handover done`, `return start` or
+`return done`, `storage_path` is empty, and `file_sha256` is `sha256(geo)`. Later photo
+entries of the same handover made on that device carry the same `geo` (the location at
+the start, not the photo's own).
+
+Payments are recorded as `payment_received`, `deposit_collected`, `deposit_deduction`
+and `deposit_refunded`. They are text entries whose `storage_path` is
+`booking_payments/<id>/evidence_json`. The JSON holds `payment_id`, `booking_id`,
+`kind`, `amount`, `currency`, `method` (`cash`, `card`, `link`, `transfer`, or null for a
+deduction or a refund given without one), `reference` and `note`. Who recorded it is
+`actor_id`, inside the context.
+
 `kind` is one of `inspection_out_photo`, `inspection_in_photo`, `damage_note`,
 `contract`, `invoice_issued`, `renter_confirmation`, `dispute_reply`, `photo_check`,
-`documents_submitted`, `identity_verified_in_person`, `handover_completed`, `pass_scanned`, `message`.
+`documents_submitted`, `identity_verified_in_person`, `handover_completed`, `pass_scanned`, `message`,
+`staff_location`, `payment_received`, `deposit_collected`, `deposit_deduction`, `deposit_refunded`.
 
 `file_sha256` is the SHA-256 of the exact stored bytes. A `damage_note` or an
 `invoice_issued` entry has no file. Its `storage_path` is `<table>/<id>/<column>`,
@@ -471,6 +513,10 @@ retroactively edit, insert or delete without it showing.
   on when the *entry* was made, not on when the photo was taken: an old photo
   can still be uploaded today. The perceptual hash helps here, because a photo
   reused from another booking is flagged as similar.
+- **Where something happened, or when a photo was taken.** In v4, `geo`, `captured_iso` and
+  `source` are what the staff device reported, sealed as reported. A device can be wrong
+  or be made to lie. The record proves what was claimed and when it was recorded, not
+  that the claim is true.
 - **Who the signer was.** A signature proves a signature was captured on a
   device at a time, and the record proves it has not changed. It does not
   establish that the named person made it. Identity rests on the licence and
