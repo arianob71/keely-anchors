@@ -1,6 +1,6 @@
 """Verify a Keely rental-record anchor against Bitcoin, without trusting Keely.
 
-Usage:  python3 verify_keely_proof.py <proof-bundle.zip>
+Usage:  python3 verify_keely_proof.py <proof-bundle.zip> [--root-keys]
         python3 verify_keely_proof.py <proof.ots> <anchor.txt> [path.json]
         python3 verify_keely_proof.py --entries <rows.json> [path.json]
         python3 verify_keely_proof.py --sig <signed.json>
@@ -251,7 +251,8 @@ EXPLORERS = (('mempool.space', 'https://mempool.space/api'),
 ZERO = '0' * 64
 SKEW = 600   # a block's timestamp may run up to 10 minutes ahead of created_iso
 TEXT_KINDS = ('damage_note', 'invoice_issued', 'renter_confirmation', 'dispute_reply', 'photo_check',
-              'documents_submitted', 'identity_verified_in_person', 'handover_completed', 'pass_scanned', 'message')
+              'documents_submitted', 'identity_verified_in_person', 'handover_completed', 'pass_scanned', 'message',
+              'payment_received', 'deposit_collected', 'deposit_deduction', 'deposit_refunded')
 
 
 def get(url):
@@ -316,6 +317,22 @@ def check_path(path_json, anchor_text):
     print(f'\nOK  booking {ref} is in this anchor')
 
 
+CONTEXT_FIELDS = ('actor_id', 'captured_iso', 'source', 'device_id', 'geo')
+
+
+def context(r):
+    """v4: the digest of who / when taken / camera or file / which device / where. With the raw fields (the operator's
+    export) it is recomputed from them and must equal a stored context_sha256; the renter's bundle holds the digest only."""
+    nz = lambda v: '' if v is None else str(v)
+    if any(k in r for k in CONTEXT_FIELDS):
+        d = hashlib.sha256('|'.join(nz(r.get(k)) for k in CONTEXT_FIELDS).encode()).hexdigest()
+        if r.get('context_sha256') and r['context_sha256'] != d:
+            sys.exit(f'FAIL  entry id {r.get("id")}: its actor / device / capture time / source / location do not match its context_sha256')
+        return d
+    if not r.get('context_sha256'): sys.exit(f'FAIL  entry id {r.get("id")} is format 4 but carries no context_sha256')
+    return r['context_sha256']
+
+
 def preimage(r):
     """The hashed text of one booking_evidence row, by its format (docs/evidence-format.md).
 
@@ -323,11 +340,18 @@ def preimage(r):
        v2  prev |booking_id |kind |label |storage_path |file_sha256 |created_iso
        v3  prev |booking_id |kind |label |storage_path |file_sha256
                 |btc_block_height |btc_block_hash |phash |created_iso
+       v4  prev |booking_id |kind |label |storage_path |file_sha256
+                |btc_block_height |btc_block_hash |phash |context_sha256 |created_iso
+           context_sha256 = sha256( actor_id |captured_iso |source |device_id |geo )
     NULL is the empty string.
     """
     nz = lambda v: '' if v is None else str(v)
     f = int(r.get('format') or 1)
-    if f >= 3:
+    if f >= 4:
+        parts = [r['prev_hash'], r['booking_id'], r['kind'], nz(r.get('label')), nz(r.get('storage_path')),
+                 r['file_sha256'], nz(r.get('btc_block_height')), nz(r.get('btc_block_hash')), nz(r.get('phash')),
+                 context(r), r['created_iso']]
+    elif f >= 3:
         parts = [r['prev_hash'], r['booking_id'], r['kind'], nz(r.get('label')), nz(r.get('storage_path')),
                  r['file_sha256'], nz(r.get('btc_block_height')), nz(r.get('btc_block_hash')), nz(r.get('phash')),
                  r['created_iso']]
@@ -370,6 +394,11 @@ def check_entries(rows_path, path_json=None):
     print('OK    every link and hash holds  (formats: ' + ', '.join(f'v{k} x{v}' for k, v in sorted(formats.items())) + f')  head {prev[:16]}...')
 
     for i, r in enumerate(rows, 1):
+        if r.get('kind') == 'staff_location' and r.get('geo') is not None:   # v4: the hashed text is the location itself
+            if hashlib.sha256(str(r['geo']).encode()).hexdigest() != r['file_sha256']:
+                sys.exit(f'FAIL  entry {i} (staff_location): the location does not hash to its file_sha256')
+            print(f'OK    entry {i}: staff location at {r.get("label")}: {r["geo"]}')
+            continue
         if r.get('kind') not in TEXT_KINDS or r.get('payload') is None: continue
         if hashlib.sha256(str(r['payload']).encode()).hexdigest() != r['file_sha256']:
             sys.exit(f'FAIL  entry {i} ({r["kind"]}): the payload does not hash to its file_sha256')
@@ -721,8 +750,8 @@ if __name__ == '__main__':
         i = sys.argv.index('--key')
         if i + 1 >= len(sys.argv): sys.exit(__doc__)
         KEY_FILE = sys.argv[i + 1]; del sys.argv[i:i + 2]
-    if len(sys.argv) == 2 and sys.argv[1].lower().endswith('.zip'):
-        check_bundle(sys.argv[1])
+    if len(sys.argv) in (2, 3) and sys.argv[1].lower().endswith('.zip') and sys.argv[2:] in ([], ['--root-keys']):
+        check_bundle(sys.argv[1])   # --root-keys: the root-key check (always part of a bundle check; keely.ae/verify prints it)
     elif len(sys.argv) >= 4 and sys.argv[1] == '--root-keys':
         rv = None
         if '--revoked' in sys.argv:
