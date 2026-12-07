@@ -1,0 +1,7 @@
+keely-anchor v4
+date:2026-12-07
+root:77cdaadf456bc1925e14bf3091bdd4bbe02ffbcd2d5bef8cc0fa12a75236af09
+leaves:2
+key_id:d8da4980
+key_sha256:d8da49806742e63e0ebe421746b00c90e1ea2dff510d12caec1835d227fc867d
+sig:E8CQv9w1wbVOP7wjEuhtjJTIOy2MVnhtNbB0GngtWfbAbl6YTNrRZsiGLEihCHt+EIfD09RdKec5VOj35Bx+Cw==
