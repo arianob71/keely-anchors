@@ -7,10 +7,11 @@ Usage:  python3 verify_keely_proof.py <proof-bundle.zip> [--root-keys]
         python3 verify_keely_proof.py --root-keys <keely-root-keys> <keely-signing-key.json.sig> [--revoked <keely-root-keys.revoked>]
         add --key <keely-signing-key.json> to any of them to use a saved copy of
         Keely's public key instead of https://keely.ae/.well-known/keely-signing-key.json
+        (and --pq-key <keely-pq-signing-key.json> for the post-quantum key of a v5 seal)
 
 With a proof bundle (the zip a renter downloads from the receipt: "Download proof
 bundle") it runs everything in one go and ends with the same four checks as
-keely.ae/trust: Unchanged · In Bitcoin · Signed by Keely · Key confirmed by root key.
+keely.ae/verify: Unchanged · In Bitcoin · Signed by Keely · Key confirmed by root key.
 The bundle carries its own copy of every key; compare the root key fingerprints it
 prints with https://keely.ae/.well-known/keely-root-keys and the public anchor log.
 
@@ -45,6 +46,12 @@ an Ed25519 signature of its fields. All of it is timestamped, so the key and the
 signature are in Bitcoin with the root. The signature is checked against Keely's
 public key.
 
+From keely-anchor v5 on, the manifest carries two signatures of the same fields: Ed25519
+(sig:) and ML-DSA-65, the post-quantum FIPS 204 signature (pq_sig:, context "keely-anchor"),
+and names both keys. A v5 seal is signed only if BOTH verify; a v5 manifest missing either
+line is bad. Checking the ML-DSA-65 signature needs the Python package "cryptography"
+(version 51 or later: pip install cryptography); everything else needs nothing beyond Python.
+
 With --sig it checks a signed Keely document on its own, such as the signature
 printed on a rental record certificate: a JSON file
 {"payload": {...}, "sig": "<base64>", "key_id": "<8 hex>"} (or "canonical": the
@@ -63,7 +70,7 @@ MAGIC = bytes.fromhex('004f70656e54696d657374616d7073000050726f6f6600bf89e2e884e
 BITCOIN = bytes.fromhex('0588960d73d71901')
 PENDING = bytes.fromhex('83dfe30d2ef90c8e')
 # Every manifest header ever issued. v3 has the same rules as v2.
-HEADERS = {'sayara-anchor v1': 1, 'sayara-anchor v2': 2, 'keely-anchor v3': 3, 'keely-anchor v4': 4}
+HEADERS = {'sayara-anchor v1': 1, 'sayara-anchor v2': 2, 'keely-anchor v3': 3, 'keely-anchor v4': 4, 'keely-anchor v5': 5}
 KEY_URL = 'https://keely.ae/.well-known/keely-signing-key.json'
 KEY_FILE = None   # --key
 ROOT_KEYS_URL = 'https://keely.ae/.well-known/keely-root-keys'
@@ -179,8 +186,76 @@ V4 = re.compile(r'\Akeely-anchor v4\ndate:(\d{4}-\d{2}-\d{2})\nroot:([0-9a-f]{64
                 r'key_id:([0-9a-f]{8})\nkey_sha256:([0-9a-f]{64})\nsig:([A-Za-z0-9+/]{86}==)\n\Z')
 
 
+# ── keely-anchor v5: Ed25519 + ML-DSA-65 (FIPS 204), both over the same canonical JSON — AND, never OR ──────────────────
+PQ_KEY_URL = 'https://keely.ae/.well-known/keely-pq-signing-key.json'
+PQ_KEY_FILE = None
+_PQ_KEYS = None
+V5 = re.compile(r'\Akeely-anchor v5\ndate:(\d{4}-\d{2}-\d{2})\nroot:([0-9a-f]{64})\nleaves:(\d{1,9})\n'
+                r'key_id:([0-9a-f]{8})\nkey_sha256:([0-9a-f]{64})\npq_alg:ML-DSA-65\npq_key_id:([0-9a-f]{8})\npq_key_sha256:([0-9a-f]{64})\n'
+                r'sig:([A-Za-z0-9+/]{86}==)\npq_sig:([A-Za-z0-9+/]{4412})\n\Z')
+
+
+def keely_pq_keys():
+    """pq key_id -> (ML-DSA-65 public key bytes, status), from --pq-key or keely.ae. None if unreachable."""
+    global _PQ_KEYS
+    if _PQ_KEYS is not None: return _PQ_KEYS
+    try:
+        doc = json.load(open(PQ_KEY_FILE)) if PQ_KEY_FILE else json.loads(get(PQ_KEY_URL))
+    except Exception:
+        return None
+    out = {}
+    for k in [doc] + list(doc.get('previous') or []):
+        if k.get('alg') != 'ML-DSA-65' or not k.get('key_id') or not k.get('public_key'): continue
+        pub = base64.b64decode(k['public_key'])
+        if len(pub) != 1952 or hashlib.sha256(pub).hexdigest()[:8] != k['key_id']: continue
+        out[k['key_id']] = (pub, k.get('status') or 'active')
+    _PQ_KEYS = out
+    return out
+
+
+def mldsa65_verify(pub, msg, sig, ctx):
+    """True / False, or None when the ML-DSA library is missing (pip install cryptography, version 51+)."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+        from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+    except ImportError:
+        return None
+    try:
+        mldsa.MLDSA65PublicKey.from_public_bytes(pub).verify(sig, msg, ctx)
+        return True
+    except InvalidSignature:
+        return False
+    except (UnsupportedAlgorithm, ValueError):
+        return None if not isinstance(sig, (bytes, bytearray)) else False
+
+
+def check_manifest_sig_v5(text):
+    m = V5.match(text)
+    if not m: sys.exit('FAIL  a keely-anchor v5 manifest must be exactly: header, date, root, leaves, key_id, key_sha256, pq_alg, pq_key_id, pq_key_sha256, sig, pq_sig')
+    date, root, leaves, kid, ksha, pqid, pqsha, sig, pqsig = m.groups()
+    payload = canonical({'type': 'keely-anchor', 'v': 2, 'date': date, 'root': root, 'leaves': int(leaves), 'key_sha256': ksha, 'key_id': kid,
+                         'pq_key_sha256': pqsha, 'pq_key_id': pqid})
+    res, pub = check_keely_sig(payload, sig, kid)
+    if res == 'offline': sys.exit('WAIT  Keely\'s public key could not be fetched: the signatures were not checked (pass --key and --pq-key to use saved copies)')
+    if res == 'unknown': sys.exit(f'FAIL  key {kid} is not one of Keely\'s signing keys')
+    if res == 'revoked': sys.exit(f'FAIL  key {kid} has been revoked')
+    if res != 'ok': sys.exit('FAIL  the Ed25519 signature does not match: not signed by Keely, or changed')
+    if hashlib.sha256(pub).hexdigest() != ksha: sys.exit('FAIL  the Ed25519 key named in the manifest is not the key that signed it')
+    keys = keely_pq_keys()
+    if keys is None: sys.exit('WAIT  Keely\'s post-quantum key could not be fetched: the ML-DSA-65 signature was not checked (pass --pq-key)')
+    if pqid not in keys: sys.exit(f'FAIL  ML-DSA-65 key {pqid} is not one of Keely\'s post-quantum keys')
+    ppub, status = keys[pqid]
+    if status == 'revoked': sys.exit(f'FAIL  ML-DSA-65 key {pqid} has been revoked')
+    if hashlib.sha256(ppub).hexdigest() != pqsha: sys.exit('FAIL  the ML-DSA-65 key named in the manifest is not the published key')
+    ok = mldsa65_verify(ppub, payload.encode(), base64.b64decode(pqsig), b'keely-anchor')
+    if ok is None: sys.exit('WAIT  the ML-DSA-65 (post-quantum) signature needs the Python package cryptography 51+: pip install cryptography')
+    if not ok: sys.exit('FAIL  the ML-DSA-65 signature does not match: not signed by Keely, or changed')
+    print(f'OK    Signed by Keely · key {kid} + ML-DSA-65 key {pqid}  (Ed25519 and ML-DSA-65 both verified; both keys\' sha256 are timestamped with the manifest)')
+
+
 def check_manifest_sig(text):
-    """keely-anchor v4: exactly these lines; Keely signed the canonical JSON of the fields."""
+    """keely-anchor v4: exactly these lines; Keely signed the canonical JSON of the fields. v5: both signatures (above)."""
+    if text.startswith('keely-anchor v5\n'): return check_manifest_sig_v5(text)
     m = V4.match(text)
     if not m: sys.exit('FAIL  a keely-anchor v4 manifest must be exactly: header, date, root, leaves, key_id, key_sha256, sig')
     date, root, leaves, kid, ksha, sig = m.groups()
@@ -714,11 +789,13 @@ def check_bundle(zip_path):
     run('In Bitcoin', bitcoin)
 
     KEY_FILE = P('keys', 'keely-signing-key.json') if os.path.exists(P('keys', 'keely-signing-key.json')) else KEY_FILE
+    global PQ_KEY_FILE
+    PQ_KEY_FILE = P('keys', 'keely-pq-signing-key.json') if os.path.exists(P('keys', 'keely-pq-signing-key.json')) else PQ_KEY_FILE
 
     def signed():
         if not has_anchor: sys.exit('WAIT  not sealed yet')
         t = open(txts[0], encoding='utf-8').read()
-        if not t.startswith('keely-anchor v4\n'): sys.exit('WAIT  this anchor predates Keely\'s signature (keely-anchor v4)')
+        if not (t.startswith('keely-anchor v4\n') or t.startswith('keely-anchor v5\n')): sys.exit('WAIT  this anchor predates Keely\'s signature (keely-anchor v4)')
         check_manifest_sig(t)
     run('Signed by Keely', signed)
 
@@ -730,13 +807,15 @@ def check_bundle(zip_path):
                                open(P('keys', 'keely-signing-key.json'), 'rb').read())
     run('Key confirmed by root key', root)
 
-    print('=== The four checks (as on keely.ae/trust) ===')
+    print('=== The four checks (as on keely.ae/verify) ===')
     for name in ('Unchanged', 'In Bitcoin', 'Signed by Keely', 'Key confirmed by root key'):
         st, out, text = res[name]
         last = [l for l in text.splitlines() if l.strip()]
         note = (last[-1][6:] if last else '') if st != 'OK' else ''
         if name == 'Key confirmed by root key' and st == 'OK' and out: note = f'{out[0]}  {out[1]}'
-        if name == 'Signed by Keely' and st == 'OK': note = (re.search(r'key ([0-9a-f]{8})', text) or [None, ''])[1] and 'key ' + re.search(r'key ([0-9a-f]{8})', text).group(1)
+        if name == 'Signed by Keely' and st == 'OK':
+            mk = re.search(r'key ([0-9a-f]{8})( \+ ML-DSA-65 key ([0-9a-f]{8}))?', text)
+            note = ('key ' + mk.group(1) + (' + ML-DSA-65 key ' + mk.group(3) if mk.group(3) else '')) if mk else ''
         if name == 'In Bitcoin' and st == 'OK':
             m = re.search(r'Bitcoin block (\d+) contains it .*?mined ([^)]+)\)', text); note = f'block {m.group(1)}, mined {m.group(2)}' if m else ''
         print(f'{st:<5} {name:<27} {note}'.rstrip())
@@ -746,6 +825,10 @@ def check_bundle(zip_path):
 
 
 if __name__ == '__main__':
+    if '--pq-key' in sys.argv:
+        i = sys.argv.index('--pq-key')
+        if i + 1 >= len(sys.argv): sys.exit(__doc__)
+        PQ_KEY_FILE = sys.argv[i + 1]; del sys.argv[i:i + 2]
     if '--key' in sys.argv:
         i = sys.argv.index('--key')
         if i + 1 >= len(sys.argv): sys.exit(__doc__)
