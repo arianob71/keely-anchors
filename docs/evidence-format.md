@@ -353,6 +353,35 @@ below) of
 The whole file, signature included, is what gets timestamped, so the signing key's
 fingerprint and the signature are in Bitcoin together with the root.
 
+From `keely-anchor v5` (same leaf rules) the manifest carries **two signatures of the same
+fields** — Ed25519 and ML-DSA-65, the post-quantum signature of FIPS 204 — and is exactly
+eleven lines:
+
+```
+keely-anchor v5
+date:2026-12-12
+root:<64 hex>
+leaves:<count>
+key_id:<8 hex>
+key_sha256:<64 hex>
+pq_alg:ML-DSA-65
+pq_key_id:<8 hex>
+pq_key_sha256:<64 hex>
+sig:<88 base64>
+pq_sig:<4412 base64>
+```
+
+Both signatures are of the canonical JSON of
+`{"type": "keely-anchor", "v": 2, "date": …, "root": …, "leaves": <integer>, "key_sha256": …, "key_id": …, "pq_key_sha256": …, "pq_key_id": …}`:
+`sig` is Ed25519 by the key in `keely-signing-key.json` (as v4), `pq_sig` is ML-DSA-65
+(3,309 bytes; FIPS 204 "pure" signing with the context string `keely-anchor`) by the key in
+`keely-pq-signing-key.json`. `pq_key_sha256` is sha256 of the 1,952-byte ML-DSA-65 public
+key and `pq_key_id` its first 8 hex. **A v5 manifest is signed only if both signatures
+verify** against keys that are not revoked (AND, never OR). A v5 manifest missing either
+line is bad — it is never read as v4: the version line is inside the timestamped bytes. The
+ML-DSA key's fingerprint is also inside the Ed25519-signed text, so the endorsed Ed25519 key
+vouches for it on every seal. Anchors made while no ML-DSA key is configured are v4, as before.
+
 `digest = sha256( manifest bytes )`. Several anchors may share a date; each is
 a separate run covering everything newer than the previous one.
 
@@ -407,10 +436,17 @@ logged or returned.
   `{"type": "keely-certificate", "v": 1, "booking_ref": "KY-…", "record_code": "<12 hex>", "head": "<64 hex>", "anchor_root": "<64 hex>" | null, "anchor_date": "YYYY-MM-DD" | null, "issued_at": "YYYY-MM-DDTHH:MM:SSZ", "key_id": …}`
   — `head` is the booking's evidence chain tip, `anchor_root` the root of the newest
   anchor holding the booking.
+- **Post-quantum key (v5 manifests)**: `https://keely.ae/.well-known/keely-pq-signing-key.json`, also in
+  the public log: `{"alg": "ML-DSA-65", "key_id": "<8 hex>", "public_key": "<base64, 1952 bytes>", "key_sha256": "<64 hex>", "valid_from": "YYYY-MM-DD", "status": "active"}`,
+  same `key_id` / `previous` / `revoked` rules. The private half is a 32-byte seed (FIPS 204 ξ) that lives only in
+  Keely's signing function. Libraries: signing and the browser check use `@noble/post-quantum` 0.8.0 (self-audited, not
+  independently audited — acceptable because a v5 seal needs the Ed25519 signature too); the Python verifier uses
+  `cryptography` 51+ (`pip install cryptography`, OpenSSL-backed). Certificates stay Ed25519 (`v: 1`) for now.
 - **Check**: `python3 tools/verify_keely_proof.py --sig signed.json` with
   `{"payload": {…}, "sig": "…", "key_id": "…"}` (or `"canonical": "<the printed text>"`);
-  anchors with a v4 manifest are checked as part of the normal anchor run. Add
-  `--key keely-signing-key.json` to use a saved copy of the public key.
+  anchors with a v4 or v5 manifest are checked as part of the normal anchor run (v5: both signatures). Add
+  `--key keely-signing-key.json` (and `--pq-key keely-pq-signing-key.json` for v5) to use saved copies of the
+  public keys.
 
 ### Root keys (the signing key's endorsement)
 
@@ -451,7 +487,7 @@ python3 verify_keely_proof.py KY-<ref>-proof.zip
 ```
 
 It runs sections 1, 3 and the two signature checks and ends with the four checks
-of keely.ae/trust — **Unchanged** (files, chain, path to the root) · **In Bitcoin** ·
+of keely.ae/verify — **Unchanged** (files, chain, path to the root) · **In Bitcoin** ·
 **Signed by Keely** · **Key confirmed by root key**. Exit code 0: all four hold;
 2: something is still pending (no Bitcoin block yet, no endorsement); 1: a check
 failed. The bundle carries its own copy of the keys: compare the printed root-key
