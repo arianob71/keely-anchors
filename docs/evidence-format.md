@@ -132,7 +132,8 @@ deduction or a refund given without one), `reference` and `note`. Who recorded i
 `kind` is one of `inspection_out_photo`, `inspection_in_photo`, `damage_note`,
 `contract`, `invoice_issued`, `renter_confirmation`, `dispute_reply`, `photo_check`,
 `documents_submitted`, `identity_verified_in_person`, `handover_completed`, `pass_scanned`, `message`,
-`staff_location`, `payment_received`, `deposit_collected`, `deposit_deduction`, `deposit_refunded`.
+`staff_location`, `payment_received`, `deposit_collected`, `deposit_deduction`, `deposit_refunded`,
+`documents_deleted`, `office_decision`, `handover_route`.
 
 `file_sha256` is the SHA-256 of the exact stored bytes. A `damage_note` or an
 `invoice_issued` entry has no file. Its `storage_path` is `<table>/<id>/<column>`,
@@ -210,7 +211,31 @@ entry (a "doesn't match" can be followed by a match, which uses the car pass).
 `storage_path` is `identity_checks/<id>/statement`, holding
 `{"at": "<UTC>", "by": "<user id>", "type": "identity_verified_in_person", "match": true | false, "reason": <text or null>, "pass_id": …, "booking_id": …, "docs_digest": …, "original_seen": true | false | null}`
 (Postgres `jsonb` text), labelled `Identity verified in person` or
-`Identity did not match`.
+`Identity did not match`. Since 0190 the driver's "This is him" on the face-crop screen is also
+an `identity_verified_in_person` entry: `storage_path` `face_confirmations/<id>/statement`, holding
+`{"at": "<UTC>", "by": "<user id>", "type": "identity_verified_in_person", "match": true, "confirmation": "this_is_him", "route": "pass_scanned" | "pass_code" | "office_id" | "qr_pickup", "face_doc_id": …, "device": …, "booking_id": …}`,
+labelled `Identity verified in person · face on file`.
+
+A `documents_deleted` entry (0184) records that the renter's ID images were deleted, under the
+company's retention policy or at the renter's request. The images go; their SHA-256 fingerprints
+stay in the earlier `documents_submitted` entry, so the record still proves what was sent.
+`storage_path` is `privacy_deletions/<id>/statement`, holding
+`{"at": "<UTC>", "doc_ids": [...], "files": <n>, "kinds": "<kinds>", "note": …, "reason": "retention" | "erasure", "retention_days": <n or null> (0185; "retention_months" in 0184), "type": "documents_deleted"}`
+(Postgres `jsonb` text), labelled `ID images deleted on <day> per retention policy` or
+`ID images deleted on <day> at the renter's request`.
+
+An `office_decision` entry (0190) is the office's decision on a held booking or an alert: approve a
+hold, allow one handover, fix the renter's name, ask for a new document, reassign or cancel the job,
+block the renter, issue or redeem an offline approval code, or act on an alert. A reason is always
+given. `storage_path` is `office_decisions/<id>/statement`, holding
+`{"action": "<action>", "alert_id": …, "at": "<UTC>", "booking_id": …, "by": "<user id>", "detail": {…}, "device": …, "hold_id": …, "reason": "<text>", "role": "owner" | "manager" | …, "type": "office_decision"}`
+(Postgres `jsonb` text), labelled `Office decision · <action>`.
+
+A `handover_route` entry (0190) records how the renter was identified at a handover or a return.
+`storage_path` is `handover_routes/<id>/statement`, holding
+`{"at": "<UTC>", "booking_id": …, "by": "<user id>", "device": …, "kind": "handover" | "return", "reason": <text or null>, "route": "pass_scanned" | "pass_code" | "office_id" | "qr_pickup" | "manual" | "stopped", "type": "handover_route"}`
+(Postgres `jsonb` text), labelled `Keely pass · scanned`, `Keely pass · code entered`, `ID added by the office`,
+`Renter added ID at pickup (QR)`, `Manual · driver photos · <reason>` or `Stopped · <reason>`.
 
 A `handover_completed` entry is the staff's "Hand over the keys" at the end of a
 handover started from the car pass: the renter confirmed the condition and signed.
@@ -241,7 +266,8 @@ A `message` entry is a WhatsApp message between the company and the renter (Keel
 `tools/verify_keely_proof.py --entries rows.json` does steps 1–3 and 5 for one
 booking's exported rows (a JSON array of `booking_evidence` rows). For a text
 entry (`damage_note`, `invoice_issued`, `renter_confirmation`, `dispute_reply`, `photo_check`,
-`documents_submitted`, `identity_verified_in_person`, `handover_completed`, `pass_scanned`, `message`), add the
+`documents_submitted`, `identity_verified_in_person`, `handover_completed`, `pass_scanned`, `message`,
+`documents_deleted`, `office_decision`, `handover_route`), add the
 hashed text to the row as `payload` and it is checked against `file_sha256` too; a
 renter confirmation is then printed with its answer and time, a photo check with its result.
 
@@ -249,6 +275,29 @@ A break tells you where: the first row whose `prev_hash` does not match is the
 earliest point something was removed or reordered.
 
 ---
+
+### Record codes
+
+A booking has one evidence chain. A **record code** is the first 12 hex characters of one
+entry's `entry_hash`: the rental record as it stood at that moment. Any entry's code finds
+the booking (receipt link, `/verify`), and every later seal covers it.
+
+A document carries the code of the moment it was made, so one rental has several codes, by
+design. A signed contract cannot carry its own hash (the hash is of the finished file), so it
+prints the record **at signing**: the entry just before the contract entry. Receipts and the
+certificate, made later, carry later codes. Each code is named by what it seals (migration
+0187, `_seal_codes` / `_seal_of`):
+
+| Name | The entry |
+| :- | :- |
+| Contract seal | the one before the latest `contract` entry (its `prev_hash`); a contract that is the booking's first entry prints none, so its own entry |
+| Handover seal | the latest `handover_completed`; before there was one, the last `inspection_out_photo` before the first return entry |
+| Return seal | the latest return entry: `inspection_in_photo`, `damage_note`, or a `renter_confirmation` whose label says return |
+| Rental seal | the newest entry: the whole rental as it stands (the certificate's code) |
+
+One entry can be several of these (a rental with nothing after the handover: its handover seal
+is its rental seal). An entry that is none of them is "the rental record" at that moment. The
+certificate lists every code of the rental with its name; `/verify` names the code it was given.
 
 ## 2. Audit entries
 
@@ -429,13 +478,19 @@ logged or returned.
 - **Signed text**: the canonical JSON of the payload — object keys sorted, no
   whitespace, UTF-8; strings, integers, booleans, null, arrays and objects only.
   In Python: `json.dumps(p, sort_keys=True, separators=(',', ':'), ensure_ascii=False)`.
-  Every payload has a `type` (`keely-anchor` or `keely-certificate`), a version `v`
+  Every payload has a `type` (`keely-anchor`, `keely-certificate` or `keely-record-versions`), a version `v`
   and the `key_id`, so a signature for one kind of document never passes as another.
 - **Certificate**: page 2 of a rental record certificate prints the signed text, the
   signature (base64) and the key id. The payload is built by Keely from the booking:
   `{"type": "keely-certificate", "v": 1, "booking_ref": "KY-…", "record_code": "<12 hex>", "head": "<64 hex>", "anchor_root": "<64 hex>" | null, "anchor_date": "YYYY-MM-DD" | null, "issued_at": "YYYY-MM-DDTHH:MM:SSZ", "key_id": …}`
   — `head` is the booking's evidence chain tip, `anchor_root` the root of the newest
   anchor holding the booking.
+- **Both versions of a record** (0191, owner only, after a record stops verifying): an export of the record as sealed
+  (each entry's chained hashes and the anchor) and as it reads now (each entry's fields, the hash recomputed from them,
+  whether it still matches, the text of a text entry), as one JSON text. Keely signs its fingerprint:
+  `{"type": "keely-record-versions", "v": 1, "booking_ref": "KY-…", "export_sha256": "<64 hex>", "generated_at": "YYYY-MM-DDTHH:MM:SSZ", "key_id": …}`
+  — check that the SHA-256 of the export text you received equals `export_sha256`, then the signature as above.
+  The download itself is an `office_decision` entry in the record (`download_both_versions`, with the export's fingerprint).
 - **Post-quantum key (v5 manifests)**: `https://keely.ae/.well-known/keely-pq-signing-key.json`, also in
   the public log: `{"alg": "ML-DSA-65", "key_id": "<8 hex>", "public_key": "<base64, 1952 bytes>", "key_sha256": "<64 hex>", "valid_from": "YYYY-MM-DD", "status": "active"}`,
   same `key_id` / `previous` / `revoked` rules. The private half is a 32-byte seed (FIPS 204 ξ) that lives only in
