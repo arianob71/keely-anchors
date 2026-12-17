@@ -328,7 +328,7 @@ SKEW = 600   # a block's timestamp may run up to 10 minutes ahead of created_iso
 TEXT_KINDS = ('damage_note', 'invoice_issued', 'renter_confirmation', 'dispute_reply', 'photo_check',
               'documents_submitted', 'identity_verified_in_person', 'handover_completed', 'pass_scanned', 'message',
               'payment_received', 'deposit_collected', 'deposit_deduction', 'deposit_refunded', 'documents_deleted',
-              'office_decision', 'handover_route')
+              'office_decision', 'handover_route', 'contract_addendum')
 
 
 def get(url):
@@ -552,6 +552,12 @@ def check_entries(rows_path, path_json=None):
             except ValueError:
                 sys.exit(f'FAIL  entry {i}: the office decision is not JSON')
             print(f'OK    entry {i}: office decision {p.get("action")} by the {p.get("role")} at {p.get("at")} — reason: {p.get("reason")}')
+        elif r['kind'] == 'contract_addendum':
+            try:
+                p = json.loads(r['payload'])
+            except ValueError:
+                sys.exit(f'FAIL  entry {i}: the addendum statement is not JSON')
+            print(f'OK    entry {i}: contract addendum signed by {p.get("signer")} ({p.get("via")}) at {p.get("at")} — addendum {str(p.get("statement_sha256"))[:12]}')
         elif r['kind'] == 'handover_route':
             try:
                 p = json.loads(r['payload'])
