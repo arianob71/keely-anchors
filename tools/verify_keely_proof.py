@@ -327,7 +327,8 @@ ZERO = '0' * 64
 SKEW = 600   # a block's timestamp may run up to 10 minutes ahead of created_iso
 TEXT_KINDS = ('damage_note', 'invoice_issued', 'renter_confirmation', 'dispute_reply', 'photo_check',
               'documents_submitted', 'identity_verified_in_person', 'handover_completed', 'pass_scanned', 'message',
-              'payment_received', 'deposit_collected', 'deposit_deduction', 'deposit_refunded')
+              'payment_received', 'deposit_collected', 'deposit_deduction', 'deposit_refunded', 'documents_deleted',
+              'office_decision', 'handover_route')
 
 
 def get(url):
@@ -538,6 +539,26 @@ def check_entries(rows_path, path_json=None):
             print(f'OK    entry {i}: car pass scanned at {p.get("at")}')
         elif r['kind'] == 'message':
             print(f'OK    entry {i}: {(r.get("label") or "message").lower()} — its text matches the hash')
+        elif r['kind'] == 'documents_deleted':
+            try:
+                p = json.loads(r['payload'])
+            except ValueError:
+                sys.exit(f'FAIL  entry {i}: the deletion statement is not JSON')
+            why = 'per the retention policy' if p.get('reason') == 'retention' else "at the renter's request"
+            print(f'OK    entry {i}: {p.get("files")} ID image(s) deleted {why} at {p.get("at")} (their fingerprints stay in the record)')
+        elif r['kind'] == 'office_decision':
+            try:
+                p = json.loads(r['payload'])
+            except ValueError:
+                sys.exit(f'FAIL  entry {i}: the office decision is not JSON')
+            print(f'OK    entry {i}: office decision {p.get("action")} by the {p.get("role")} at {p.get("at")} — reason: {p.get("reason")}')
+        elif r['kind'] == 'handover_route':
+            try:
+                p = json.loads(r['payload'])
+            except ValueError:
+                sys.exit(f'FAIL  entry {i}: the identity route statement is not JSON')
+            why = f' — reason: {p.get("reason")}' if p.get('reason') else ''
+            print(f'OK    entry {i}: {p.get("kind")} identity route {p.get("route")} at {p.get("at")}{why}')
         else:
             print(f'OK    entry {i}: {r["kind"]} text matches its hash')
 
