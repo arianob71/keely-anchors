@@ -133,7 +133,7 @@ deduction or a refund given without one), `reference` and `note`. Who recorded i
 `contract`, `invoice_issued`, `renter_confirmation`, `dispute_reply`, `photo_check`,
 `documents_submitted`, `identity_verified_in_person`, `handover_completed`, `pass_scanned`, `message`,
 `staff_location`, `payment_received`, `deposit_collected`, `deposit_deduction`, `deposit_refunded`,
-`documents_deleted`, `office_decision`, `handover_route`.
+`documents_deleted`, `office_decision`, `handover_route`, `contract_addendum`, `contract_addendum_pdf`.
 
 `file_sha256` is the SHA-256 of the exact stored bytes. A `damage_note` or an
 `invoice_issued` entry has no file. Its `storage_path` is `<table>/<id>/<column>`,
@@ -237,6 +237,18 @@ A `handover_route` entry (0190) records how the renter was identified at a hando
 (Postgres `jsonb` text), labelled `Keely pass · scanned`, `Keely pass · code entered`, `ID added by the office`,
 `Renter added ID at pickup (QR)`, `Manual · driver photos · <reason>` or `Stopped · <reason>`.
 
+A `contract_addendum` entry (0196) is the renter's signature on a change to a signed contract: an extension
+(`extend_booking`) or a car swap (`swap_car`). The addendum itself (`changes`, the contract's `signed_fingerprint`) is
+hashed as `statement_sha256`; `storage_path` is `contract_addenda/<id>/signed_statement`, holding
+`{"addendum_id": …, "at": "<UTC>", "signature_sha256": "<64 hex>", "signer": "<name>", "statement_sha256": "<64 hex>", "type": "contract_addendum", "via": "link" | "in_person"}`
+(Postgres `jsonb` text), labelled `Contract addendum · extension · signed` or `Contract addendum · car swap · signed`.
+Since 0199 a second entry follows it, kind `contract_addendum_pdf`: the signed addendum PDF the server built (the change,
+the signer's name and drawn signature), a file at `contracts/<operator>/<booking>/addendum-<id>-<ms>.pdf` hashed like a
+signed contract, labelled `… · signed PDF`. A signed contract's PDF is built by the server too (0198 / 0199): from the
+stored agreement data and terms, the client sends only the signatures.
+A signed contract itself keeps `signed_fingerprint` = SHA-256 of its terms and data snapshot as signed, and
+`received_at`, the server's time the signature arrived (`signed_at` is the device's).
+
 A `handover_completed` entry is the staff's "Hand over the keys" at the end of a
 handover started from the car pass: the renter confirmed the condition and signed.
 `storage_path` is `handover_sessions/<id>/completion_statement`, holding
@@ -267,7 +279,7 @@ A `message` entry is a WhatsApp message between the company and the renter (Keel
 booking's exported rows (a JSON array of `booking_evidence` rows). For a text
 entry (`damage_note`, `invoice_issued`, `renter_confirmation`, `dispute_reply`, `photo_check`,
 `documents_submitted`, `identity_verified_in_person`, `handover_completed`, `pass_scanned`, `message`,
-`documents_deleted`, `office_decision`, `handover_route`), add the
+`documents_deleted`, `office_decision`, `handover_route`, `contract_addendum`), add the
 hashed text to the row as `payload` and it is checked against `file_sha256` too; a
 renter confirmation is then printed with its answer and time, a photo check with its result.
 
