@@ -328,7 +328,7 @@ SKEW = 600   # a block's timestamp may run up to 10 minutes ahead of created_iso
 TEXT_KINDS = ('damage_note', 'invoice_issued', 'renter_confirmation', 'dispute_reply', 'photo_check',
               'documents_submitted', 'identity_verified_in_person', 'handover_completed', 'pass_scanned', 'message',
               'payment_received', 'deposit_collected', 'deposit_deduction', 'deposit_refunded', 'documents_deleted',
-              'office_decision', 'handover_route', 'contract_addendum')
+              'office_decision', 'handover_route', 'contract_addendum', 'payment_reversed')
 
 
 def get(url):
