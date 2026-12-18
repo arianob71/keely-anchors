@@ -129,11 +129,18 @@ and `deposit_refunded`. They are text entries whose `storage_path` is
 deduction or a refund given without one), `reference` and `note`. Who recorded it is
 `actor_id`, inside the context.
 
+A payment recorded by mistake is reversed in full by the owner or a manager (0201): a
+`payment_reversed` text entry at `booking_payments/<id>/evidence_json`, whose JSON holds
+`payment_id` (the reversal), `booking_id`, `kind` (`payment_reversed`), `reverses` (the entry
+reversed), `reversed_kind`, `amount` (the amount reversed), `currency`, `method` and `reason`.
+The ledger row of a reversal has the reversed entry's kind and the negative amount, so every
+total nets it out; an entry is reversed at most once, and a reversal is never reversed.
+
 `kind` is one of `inspection_out_photo`, `inspection_in_photo`, `damage_note`,
 `contract`, `invoice_issued`, `renter_confirmation`, `dispute_reply`, `photo_check`,
 `documents_submitted`, `identity_verified_in_person`, `handover_completed`, `pass_scanned`, `message`,
 `staff_location`, `payment_received`, `deposit_collected`, `deposit_deduction`, `deposit_refunded`,
-`documents_deleted`, `office_decision`, `handover_route`, `contract_addendum`, `contract_addendum_pdf`.
+`documents_deleted`, `office_decision`, `handover_route`, `contract_addendum`, `contract_addendum_pdf`, `payment_reversed`.
 
 `file_sha256` is the SHA-256 of the exact stored bytes. A `damage_note` or an
 `invoice_issued` entry has no file. Its `storage_path` is `<table>/<id>/<column>`,
@@ -279,7 +286,7 @@ A `message` entry is a WhatsApp message between the company and the renter (Keel
 booking's exported rows (a JSON array of `booking_evidence` rows). For a text
 entry (`damage_note`, `invoice_issued`, `renter_confirmation`, `dispute_reply`, `photo_check`,
 `documents_submitted`, `identity_verified_in_person`, `handover_completed`, `pass_scanned`, `message`,
-`documents_deleted`, `office_decision`, `handover_route`, `contract_addendum`), add the
+`documents_deleted`, `office_decision`, `handover_route`, `contract_addendum`, `payment_reversed`), add the
 hashed text to the row as `payload` and it is checked against `file_sha256` too; a
 renter confirmation is then printed with its answer and time, a photo check with its result.
 
