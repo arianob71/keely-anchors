@@ -22,7 +22,7 @@ is ever disputed, what is published here is what was published then.
 
 | file | what it is |
 |---|---|
-| `manifest.txt` | the file that was timestamped — these exact bytes (four lines; from `keely-anchor v4` seven, signed by Keely) |
+| `manifest.txt` | the file that was timestamped — these exact bytes (four lines; from `keely-anchor v4` seven, signed by Keely; from `keely-anchor v6` each names the previous run's manifest: `prev_manifest_sha256`) |
 | `leaves.txt` | every leaf hash in the tree, sorted, one per line |
 | `*.ots` | the OpenTimestamps proof from each calendar |
 | `block.txt` | the Bitcoin block that commits to it, once confirmed |
@@ -94,6 +94,7 @@ An operator can export a booking's `path.json`. Pass it as a third argument:
 
 ```bash
 python3 tools/verify_keely_proof.py <proof.ots> manifest.txt KY-ABC123-path.json
+python3 tools/verify_keely_proof.py --chain .     # every folder's manifest.txt: no night removed or altered (v6+)
 ```
 
 That recomputes the booking's leaf, replays its Merkle path to the root, and
