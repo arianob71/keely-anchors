@@ -4,6 +4,7 @@ Usage:  python3 verify_keely_proof.py <proof-bundle.zip> [--root-keys]
         python3 verify_keely_proof.py <proof.ots> <anchor.txt> [path.json]
         python3 verify_keely_proof.py --entries <rows.json> [path.json]
         python3 verify_keely_proof.py --sig <signed.json>
+        python3 verify_keely_proof.py --chain <log folder | manifest files in order…>
         python3 verify_keely_proof.py --root-keys <keely-root-keys> <keely-signing-key.json.sig> [--revoked <keely-root-keys.revoked>]
         add --key <keely-signing-key.json> to any of them to use a saved copy of
         Keely's public key instead of https://keely.ae/.well-known/keely-signing-key.json
@@ -52,6 +53,14 @@ and names both keys. A v5 seal is signed only if BOTH verify; a v5 manifest miss
 line is bad. Checking the ML-DSA-65 signature needs the Python package "cryptography"
 (version 51 or later: pip install cryptography); everything else needs nothing beyond Python.
 
+From keely-anchor v6 on (v6 unsigned, v7 = v4's signature, v8 = v5's two), each manifest names
+the previous run's: prev_manifest_sha256, the sha256 of its exact bytes (64 zeros for the first),
+inside the signed fields too. A proof bundle carries that previous manifest (anchor/previous.manifest)
+and the link is checked under Unchanged. With --chain it checks the whole public log (its folders'
+manifest.txt files, or manifest files in order): every link, flagging a MISSING day (a broken link
+across non-consecutive dates) or an ALTERED one (a broken link between consecutive runs); a night
+with nothing new still has a manifest (leaves:0).
+
 With --sig it checks a signed Keely document on its own, such as the signature
 printed on a rental record certificate: a JSON file
 {"payload": {...}, "sig": "<base64>", "key_id": "<8 hex>"} (or "canonical": the
@@ -64,13 +73,15 @@ Records sealed before October 2026 are labelled sayara (sayara-anchor v1/v2);
 later ones keely-anchor v3. All three are accepted. tools/verify_sayara_proof.py
 in the public log is an identical copy, kept so old links keep working.
 """
-import base64, hashlib, json, re, sys, urllib.request, urllib.error, datetime
+import base64, hashlib, json, os, re, sys, urllib.request, urllib.error, datetime
 
 MAGIC = bytes.fromhex('004f70656e54696d657374616d7073000050726f6f6600bf89e2e884e89294')
 BITCOIN = bytes.fromhex('0588960d73d71901')
 PENDING = bytes.fromhex('83dfe30d2ef90c8e')
 # Every manifest header ever issued. v3 has the same rules as v2.
-HEADERS = {'sayara-anchor v1': 1, 'sayara-anchor v2': 2, 'keely-anchor v3': 3, 'keely-anchor v4': 4, 'keely-anchor v5': 5}
+HEADERS = {'sayara-anchor v1': 1, 'sayara-anchor v2': 2, 'keely-anchor v3': 3, 'keely-anchor v4': 4, 'keely-anchor v5': 5,
+           'keely-anchor v6': 6, 'keely-anchor v7': 7, 'keely-anchor v8': 8}
+SIGNED = (4, 5, 7, 8)   # v6 is the unsigned linked manifest
 KEY_URL = 'https://keely.ae/.well-known/keely-signing-key.json'
 KEY_FILE = None   # --key
 ROOT_KEYS_URL = 'https://keely.ae/.well-known/keely-root-keys'
@@ -253,9 +264,116 @@ def check_manifest_sig_v5(text):
     print(f'OK    Signed by Keely · key {kid} + ML-DSA-65 key {pqid}  (Ed25519 and ML-DSA-65 both verified; both keys\' sha256 are timestamped with the manifest)')
 
 
+# ── keely-anchor v6 / v7 / v8: the manifest chain — v3 / v4 / v5 + prev_manifest_sha256 (inside the signed payload: v 3 / v 4) ──
+V6 = re.compile(r'\Akeely-anchor v6\ndate:(\d{4}-\d{2}-\d{2})\nroot:([0-9a-f]{64})\nleaves:(\d{1,9})\nprev_manifest_sha256:([0-9a-f]{64})\n\Z')
+V7 = re.compile(r'\Akeely-anchor v7\ndate:(\d{4}-\d{2}-\d{2})\nroot:([0-9a-f]{64})\nleaves:(\d{1,9})\nprev_manifest_sha256:([0-9a-f]{64})\n'
+                r'key_id:([0-9a-f]{8})\nkey_sha256:([0-9a-f]{64})\nsig:([A-Za-z0-9+/]{86}==)\n\Z')
+V8 = re.compile(r'\Akeely-anchor v8\ndate:(\d{4}-\d{2}-\d{2})\nroot:([0-9a-f]{64})\nleaves:(\d{1,9})\nprev_manifest_sha256:([0-9a-f]{64})\n'
+                r'key_id:([0-9a-f]{8})\nkey_sha256:([0-9a-f]{64})\npq_alg:ML-DSA-65\npq_key_id:([0-9a-f]{8})\npq_key_sha256:([0-9a-f]{64})\n'
+                r'sig:([A-Za-z0-9+/]{86}==)\npq_sig:([A-Za-z0-9+/]{4412})\n\Z')
+
+
+def prev_of(text):
+    """The link a manifest carries (v6+): sha256 of the previous run's manifest bytes. None before v6."""
+    if not re.match(r'keely-anchor v[678]\n', text): return None
+    m = re.search(r'^prev_manifest_sha256:([0-9a-f]{64})$', text, re.M)
+    return m.group(1) if m else None
+
+
+def _ed_check(payload, sig, kid, ksha, wait_exit):
+    res, pub = check_keely_sig(payload, sig, kid)
+    if res == 'offline':
+        msg = 'WAIT  Keely\'s public key could not be fetched: the signature was not checked (pass --key to use a saved copy)'
+        if wait_exit: sys.exit(msg)
+        print(msg); return False
+    if res == 'unknown': sys.exit(f'FAIL  key {kid} is not one of Keely\'s signing keys')
+    if res == 'revoked': sys.exit(f'FAIL  key {kid} has been revoked')
+    if res != 'ok': sys.exit('FAIL  the manifest signature does not match: not signed by Keely, or changed')
+    if hashlib.sha256(pub).hexdigest() != ksha: sys.exit('FAIL  the key named in the manifest is not the key that signed it')
+    return True
+
+
+def check_manifest_sig_v7(text):
+    m = V7.match(text)
+    if not m: sys.exit('FAIL  a keely-anchor v7 manifest must be exactly: header, date, root, leaves, prev_manifest_sha256, key_id, key_sha256, sig')
+    date, root, leaves, prev, kid, ksha, sig = m.groups()
+    payload = canonical({'type': 'keely-anchor', 'v': 3, 'date': date, 'root': root, 'leaves': int(leaves), 'prev_manifest_sha256': prev, 'key_sha256': ksha, 'key_id': kid})
+    if _ed_check(payload, sig, kid, ksha, False): print(f'OK    Signed by Keely · key {kid}  (Ed25519, the link to the previous manifest included)')
+
+
+def check_manifest_sig_v8(text):
+    m = V8.match(text)
+    if not m: sys.exit('FAIL  a keely-anchor v8 manifest must be exactly: header, date, root, leaves, prev_manifest_sha256, key_id, key_sha256, pq_alg, pq_key_id, pq_key_sha256, sig, pq_sig')
+    date, root, leaves, prev, kid, ksha, pqid, pqsha, sig, pqsig = m.groups()
+    payload = canonical({'type': 'keely-anchor', 'v': 4, 'date': date, 'root': root, 'leaves': int(leaves), 'prev_manifest_sha256': prev, 'key_sha256': ksha, 'key_id': kid,
+                         'pq_key_sha256': pqsha, 'pq_key_id': pqid})
+    _ed_check(payload, sig, kid, ksha, True)
+    keys = keely_pq_keys()
+    if keys is None: sys.exit('WAIT  Keely\'s post-quantum key could not be fetched: the ML-DSA-65 signature was not checked (pass --pq-key)')
+    if pqid not in keys: sys.exit(f'FAIL  ML-DSA-65 key {pqid} is not one of Keely\'s post-quantum keys')
+    ppub, status = keys[pqid]
+    if status == 'revoked': sys.exit(f'FAIL  ML-DSA-65 key {pqid} has been revoked')
+    if hashlib.sha256(ppub).hexdigest() != pqsha: sys.exit('FAIL  the ML-DSA-65 key named in the manifest is not the published key')
+    ok = mldsa65_verify(ppub, payload.encode(), base64.b64decode(pqsig), b'keely-anchor')
+    if ok is None: sys.exit('WAIT  the ML-DSA-65 (post-quantum) signature needs the Python package cryptography 51+: pip install cryptography')
+    if not ok: sys.exit('FAIL  the ML-DSA-65 signature does not match: not signed by Keely, or changed')
+    print(f'OK    Signed by Keely · key {kid} + ML-DSA-65 key {pqid}  (both verified; the link to the previous manifest included)')
+
+
+def check_link(text, prev_text):
+    """A v6+ manifest names sha256(previous manifest bytes); prev_text: that manifest (None: the first of the log)."""
+    link = prev_of(text)
+    if link is None: return
+    if prev_text is None:
+        if link == '0' * 64: print('OK    the first manifest of the log (its link is 64 zeros)')
+        else: print('WAIT  the previous manifest is not here: the link to it was not checked')
+        return
+    got = hashlib.sha256(prev_text.encode('utf-8') if isinstance(prev_text, str) else prev_text).hexdigest()
+    if got != link: sys.exit(f'FAIL  the previous manifest is not the one this night linked to ({got[:12]}… ≠ {link[:12]}…): a day of the log was removed or altered')
+    d = re.search(r'^date:(\S+)$', prev_text if isinstance(prev_text, str) else prev_text.decode(), re.M)
+    print(f'OK    linked to the previous manifest{" (" + d.group(1) + ")" if d else ""}  (sha256 {link[:16]}...)')
+
+
+def check_chain(paths):
+    """The public log (folders with manifest.txt, or manifest files), in publishing order (folder / file names sort by
+    date and time): each v6+ manifest must name the sha256 of the one before it. A broken link is a MISSING day when the
+    dates either side are not consecutive, else an ALTERED one. A gap with intact links is a night the anchor did not run."""
+    files = []
+    for p in paths:
+        if os.path.isdir(p):
+            for root, _, names in os.walk(p):
+                files += [os.path.join(root, n) for n in names if n == 'manifest.txt']
+        else: files.append(p)
+    files.sort()
+    if len(files) < 2: sys.exit('FAIL  give at least two manifests (a log folder, or manifest files in order)')
+    texts = [open(f, 'rb').read() for f in files]
+    day = lambda t: (lambda m: datetime.date.fromisoformat(m.group(1).decode()) if m else None)(re.search(rb'^date:(\d{4}-\d{2}-\d{2})$', t, re.M))
+    bad, links, gaps = [], 0, []
+    for i in range(1, len(texts)):
+        link = prev_of(texts[i].decode('utf-8', 'replace'))
+        d0, d1 = day(texts[i - 1]), day(texts[i])
+        broken = link is not None and hashlib.sha256(texts[i - 1]).hexdigest() != link
+        if link is not None and not broken: links += 1
+        if broken:
+            if d0 and d1 and (d1 - d0).days > 1:
+                miss = [str(d0 + datetime.timedelta(days=k)) for k in range(1, (d1 - d0).days)]
+                bad.append(f'MISSING  the manifest(s) between {d0} and {d1} ({", ".join(miss)}): {files[i]} links to one that is not in the log')
+            else:
+                bad.append(f'ALTERED  {files[i - 1]} ({d0}) is not the manifest {files[i]} ({d1}) linked to')
+        elif d0 and d1 and (d1 - d0).days > 1:
+            gaps += [str(d0 + datetime.timedelta(days=k)) for k in range(1, (d1 - d0).days)]
+    for b in bad: print('FAIL  ' + b)
+    if gaps: print('WAIT  no manifest for ' + ', '.join(gaps) + ' (the links either side are intact: the anchor did not run those nights)')
+    if bad: sys.exit(f'FAIL  the manifest chain is broken in {len(bad)} place(s)')
+    print(f'OK    {links} link(s) checked across {len(files)} manifests: no day removed or altered')
+    print('\nVERIFIED  The log is complete and unchanged from its first linked manifest on.')
+
+
 def check_manifest_sig(text):
     """keely-anchor v4: exactly these lines; Keely signed the canonical JSON of the fields. v5: both signatures (above)."""
     if text.startswith('keely-anchor v5\n'): return check_manifest_sig_v5(text)
+    if text.startswith('keely-anchor v8\n'): return check_manifest_sig_v8(text)
+    if text.startswith('keely-anchor v7\n'): return check_manifest_sig_v7(text)
     m = V4.match(text)
     if not m: sys.exit('FAIL  a keely-anchor v4 manifest must be exactly: header, date, root, leaves, key_id, key_sha256, sig')
     date, root, leaves, kid, ksha, sig = m.groups()
@@ -622,7 +740,8 @@ def check_ots(ots_path, txt_path, sig=True):
     file_hash = hashlib.sha256(open(txt_path, 'rb').read()).digest()
     if file_hash != digest: sys.exit('FAIL  the .txt does not match this proof')
     print(f'OK    file fingerprint matches the proof  ({digest.hex()[:16]}...)  [{head}]')
-    if HEADERS[head] >= 4 and sig: check_manifest_sig(anchor_text)
+    if HEADERS[head] in SIGNED and sig: check_manifest_sig(anchor_text)
+    if HEADERS[head] == 6 and not V6.match(anchor_text): sys.exit('FAIL  a keely-anchor v6 manifest must be exactly: header, date, root, leaves, prev_manifest_sha256')
 
     found = []; walk(r, digest, found)
     btc = [f for f in found if f[0] == 'bitcoin']
@@ -799,7 +918,11 @@ def check_bundle(zip_path):
         print(f'OK    {len(files)} file(s) match the fingerprints sealed for them')
         if gone: print(f'WAIT  {len(gone)} sealed file(s) could not be read from storage when the bundle was made; their records still check')
         check_entries(rows, path if os.path.exists(path) else None)
-        if has_anchor: check_path(path, open(txts[0], encoding='utf-8').read())
+        if has_anchor:
+            check_path(path, open(txts[0], encoding='utf-8').read())
+            pm = P('anchor', 'previous.manifest')   # v6+: the run before, whose sha256 the night's manifest names
+            if prev_of(open(txts[0], encoding='utf-8').read()) is not None:
+                check_link(open(txts[0], encoding='utf-8').read(), open(pm, 'rb').read().decode('utf-8') if os.path.exists(pm) else None)
         else: print('WAIT  not sealed into an anchor yet (tonight)')
     run('Unchanged', unchanged)
 
@@ -822,7 +945,8 @@ def check_bundle(zip_path):
     def signed():
         if not has_anchor: sys.exit('WAIT  not sealed yet')
         t = open(txts[0], encoding='utf-8').read()
-        if not (t.startswith('keely-anchor v4\n') or t.startswith('keely-anchor v5\n')): sys.exit('WAIT  this anchor predates Keely\'s signature (keely-anchor v4)')
+        if t.startswith('keely-anchor v6\n'): sys.exit('WAIT  this anchor is not signed (keely-anchor v6: signing was unavailable that night)')
+        if not re.match(r'keely-anchor v[4578]\n', t): sys.exit('WAIT  this anchor predates Keely\'s signature (keely-anchor v4)')
         check_manifest_sig(t)
     run('Signed by Keely', signed)
 
@@ -869,6 +993,8 @@ if __name__ == '__main__':
         if len(sys.argv) != 4: sys.exit(__doc__)
         check_root_keys(sys.argv[2], sys.argv[3], rv)
         print('\nVERIFIED  Keely\'s signing key is endorsed by one of its root keys.')
+    elif len(sys.argv) >= 3 and sys.argv[1] == '--chain':
+        check_chain(sys.argv[2:])
     elif len(sys.argv) == 3 and sys.argv[1] == '--sig':
         check_sig_file(sys.argv[2])
     elif len(sys.argv) in (3, 4) and sys.argv[1] == '--entries':
