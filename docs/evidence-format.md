@@ -450,6 +450,57 @@ line is bad — it is never read as v4: the version line is inside the timestamp
 ML-DSA key's fingerprint is also inside the Ed25519-signed text, so the endorsed Ed25519 key
 vouches for it on every seal. Anchors made while no ML-DSA key is configured are v4, as before.
 
+From `keely-anchor v6` every manifest **names the previous one**: a
+`prev_manifest_sha256:` line, right after `leaves:`, holding the sha256 of the
+previous run's manifest bytes — the latest anchor before it, whatever its version
+(the first linked manifest names the last v3 / v4 / v5 one; a log's very first
+manifest names 64 zeros). The three linked versions differ only in their signatures,
+exactly as v3 / v4 / v5 do:
+
+```
+keely-anchor v6                     keely-anchor v7                     keely-anchor v8
+date:2026-12-23                     date:…                              date:…
+root:<64 hex>                       root:…                              root:…
+leaves:<count>                      leaves:…                            leaves:…
+prev_manifest_sha256:<64 hex>       prev_manifest_sha256:…              prev_manifest_sha256:…
+                                    key_id:<8 hex>                      key_id:<8 hex>
+                                    key_sha256:<64 hex>                 key_sha256:<64 hex>
+                                    sig:<88 base64>                     pq_alg:ML-DSA-65
+                                                                        pq_key_id:<8 hex>
+                                                                        pq_key_sha256:<64 hex>
+                                                                        sig:<88 base64>
+                                                                        pq_sig:<4412 base64>
+```
+
+v6 is unsigned (signing unavailable that night), v7 is signed as v4, v8 as v5 (both
+signatures, AND). The signed payload carries the link too:
+`{"type": "keely-anchor", "v": 3, "date": …, "root": …, "leaves": <integer>, "prev_manifest_sha256": …, "key_sha256": …, "key_id": …}`
+for v7, and for v8 the same with `"v": 4` plus `pq_key_sha256` and `pq_key_id`. A
+linked manifest without its `prev_manifest_sha256` line is bad — never read as
+v3 / v4 / v5.
+
+**Every night publishes a manifest**, also when nothing changed: `leaves:0` and
+`root:` 64 zeros (once a day; a second run on a day that already has an anchor and
+nothing new adds none). So the log has one link per night, and removing a day breaks
+it.
+
+**Checking the chain.** Walk the manifests in publishing order (the public log's
+folders sort by date and time). For each linked manifest, sha256 the exact bytes of
+the one before it and compare with its `prev_manifest_sha256`:
+
+- equal: the link holds;
+- different, and the two dates are not consecutive: a **missing** day — a manifest
+  between them was removed;
+- different, and the dates are consecutive (or the same): an **altered** day — the
+  manifest before it is not the one that was linked.
+
+Consecutive manifests whose dates skip a day but whose link holds are a night the
+anchor did not run (a gap, not a break). The newest manifest has nothing after it to
+vouch for it; its own `.ots` proof does. `python3 verify_keely_proof.py --chain <log
+folder>` runs this check; keely.ae/verify checks the link of the record's own anchor
+against the manifest before it (`anchor.prev_manifest` in the lookup), and the proof
+bundle carries that manifest as `anchor/previous.manifest`.
+
 `digest = sha256( manifest bytes )`. Several anchors may share a date; each is
 a separate run covering everything newer than the previous one.
 
@@ -552,7 +603,8 @@ On the receipt, after the phone check, **Download proof bundle** gives
 `KY-<ref>-proof.zip`: `records/evidence.json` (every evidence row of the booking with
 exactly the fields its hash covers), `records/files.json` + `files/` (the contract and
 the pickup / return photos, the sealed bytes), `records/path.json`, `anchor/` (the
-night's manifest, its `.ots` proofs, `signature.json`), `keys/` (the signing key, the
+night's manifest, its `.ots` proofs, `signature.json`, from v6 also the manifest
+before it as `previous.manifest`), `keys/` (the signing key, the
 root keys, the endorsement `.sig`, the revocation list), `README.txt` and
 `verify_keely_proof.py`.
 
@@ -561,7 +613,7 @@ python3 verify_keely_proof.py KY-<ref>-proof.zip
 ```
 
 It runs sections 1, 3 and the two signature checks and ends with the four checks
-of keely.ae/verify — **Unchanged** (files, chain, path to the root) · **In Bitcoin** ·
+of keely.ae/verify — **Unchanged** (files, chain, path to the root; from v6 also the manifest's link to the one before it) · **In Bitcoin** ·
 **Signed by Keely** · **Key confirmed by root key**. Exit code 0: all four hold;
 2: something is still pending (no Bitcoin block yet, no endorsement); 1: a check
 failed. The bundle carries its own copy of the keys: compare the printed root-key
